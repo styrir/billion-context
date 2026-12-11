@@ -191,6 +191,7 @@ test("recordRetrieveHit: per-ref counts with a bounded map", () => {
 
 test("own-session target entry point: flag off → plain; flag on → re-ranked", () => {
     const f = foldBlocks(true);
+    f.session.blockContents.clear(); // Compare both ranking paths over summaries alone.
     storeEffectiveSearchPlanAware(f.session, false);
     const off = executeSearchContextTarget({ query: "token" }, f.core, f.session.id, f.session.state, { messages: planMessages(), config: f.config, session: f.session, log: () => {} }).text;
     assert.equal(off, executeSearchContext({ query: "token" }, f.core, f.session.state).text, "unflagged ctx → plain output");

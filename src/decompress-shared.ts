@@ -101,13 +101,13 @@ function resolveToFileTarget(target: string): { resolved?: string; refusal?: str
  *  plugin-mode success-header detection (plugin.ts) both read it as a failure;
  *  labels the preview as NOT a completed export, keeps the OS reason, and gives
  *  a recoverable retry. */
-function exportFailureReceipt(path: string, err: unknown, body: string): ProxyToolResult {
+function exportFailureReceipt(path: string, err: unknown, body: string, incompleteHeader?: string): ProxyToolResult {
     const preview = safePrefix(body, 4000);
-    const scope = preview.length < body.length ? `partial content follows (${preview.length} of ${body.length} chars)` : "full content follows";
+    const scope = preview.length < body.length ? `partial content follows (${preview.length} of ${body.length} chars)` : incompleteHeader ? "available content follows" : "full content follows";
     return toolFail(
         `[decompress FAILED: could not write export to ${path}: ${String(err)}]\n` +
         `The export did NOT complete — ${scope}. Retry with a writable filesystem path, or omit toFile to restore inline.\n` +
-        preview,
+        (incompleteHeader ? `${incompleteHeader}\n${preview}` : preview),
     );
 }
 
@@ -120,7 +120,7 @@ function exportFailureReceipt(path: string, err: unknown, body: string): ProxyTo
  *  a status-carrying result (#2204) — success pointer on write, toolFail receipt
  *  when the target is refused or the write fails. Never a bare string, so no
  *  caller can re-wrap a failure as toolOk. */
-function toFilePointer(args: Record<string, unknown>, ctx: ProxyToolCtx, header: string, body: string): ProxyToolResult | null {
+function toFilePointer(args: Record<string, unknown>, ctx: ProxyToolCtx, header: string, body: string, complete: boolean): ProxyToolResult | null {
     const raw = args.toFile;
     if (raw === undefined || raw === null) return null;
     if (typeof raw !== "string") {
@@ -141,7 +141,7 @@ function toFilePointer(args: Record<string, unknown>, ctx: ProxyToolCtx, header:
         return toolOk(`${header}\nContent (${body.length} chars) written to: ${resolved}\nUse the read tool to access it.`);
     } catch (e) {
         ctx.log(`[acp-decompress] toFile write failed: ${resolved} — ${String(e)}`);
-        return exportFailureReceipt(resolved, e, body);
+        return exportFailureReceipt(resolved, e, body, complete ? undefined : header);
     }
 }
 
@@ -167,6 +167,35 @@ function hasRangeArgs(args: Record<string, unknown>): boolean {
     const start = typeof args.startId === "string" ? args.startId.trim() : "";
     const end = typeof args.endId === "string" ? args.endId.trim() : "";
     return start !== "" || end !== "";
+}
+
+function recoverBlock(session: Session, block: CompressionBlock, full: boolean, messages?: CoreMessage[]) {
+    const cached = blockContentSnapshot(session.blockContents, block);
+    let view = full ? cached?.full : (cached?.one ?? cached?.full);
+    if ((!view?.text || !view.count) && messages) {
+        const remaining = new Set(block.effectiveMessageIds);
+        view = collectBlockContent(session.state, block, messages.filter((m) => remaining.delete(m.id)), { full });
+    }
+    if (!view?.text || !view.count) {
+        return { body: block.summary, status: "summary only, originals unavailable", complete: false };
+    }
+
+    // One-level recovery counts each active child summary once, in place of its messages.
+    let expected = block.effectiveMessageIds.length;
+    if (!full && block.directBlockIds.length > 0) {
+        const direct = new Set(block.effectiveMessageIds);
+        let summaries = 0;
+        for (const id of block.directBlockIds) {
+            const child = session.state.blocks.find((b) => b.blockId === id);
+            if (!child?.active) continue;
+            for (const raw of child.effectiveMessageIds) direct.delete(raw);
+            summaries++;
+        }
+        expected = direct.size + summaries;
+    }
+    const complete = view.count === expected;
+    const status = complete ? (full ? "full, complete" : "one level, complete") : "partial recovery";
+    return { body: view.text, status: `${view.count} item(s), ${status}`, complete };
 }
 
 export function resolveDecompress(
@@ -218,23 +247,7 @@ export function resolveDecompress(
     }
 
     const full = args.full === true || args.full === "true";
-    const cached = blockContentSnapshot(ctx.session.blockContents, block);
-    let body: string;
-    let count: number;
-    if (cached) {
-        // Honor the full flag: `one` = direct msgs + nested child summaries,
-        // `full` = all original messages. Returning the cached full text
-        // unconditionally would break the default one-level semantics.
-        // `one === null` means the two views were byte-identical at cache
-        // time and deduped to one copy (#401).
-        const view = full ? cached.full : (cached.one ?? cached.full);
-        body = view.text;
-        count = view.count;
-    } else {
-        const collected = collectBlockContent(ctx.session.state, block, ctx.compressMessages ?? ctx.messages, { full });
-        body = collected.text || block.summary;
-        count = collected.count;
-    }
+    const { body, status, complete } = recoverBlock(ctx.session, block, full, ctx.compressMessages ?? ctx.messages);
     // #1336: retrieve-quality proxy — a whole-block restore where a precise
     // path existed (per-message coverage recorded AND CCR armed ⇒ range-restore
     // or targeted acp_retrieve would have sufficed) is the failure shape plan-
@@ -244,9 +257,10 @@ export function resolveDecompress(
         ctx.session.stats.wholeBlockRestoresPreciseAvailable = (ctx.session.stats.wholeBlockRestoresPreciseAvailable ?? 0) + 1;
     }
 
-    const header = `[Block ${blockId} content — ${count} item(s)${full ? ", full" : ""}]`;
-    const toFileOut = toFilePointer(args, ctx, header, body);
-    if (toFileOut !== null) return toFileOut;
+    const header = `[${complete ? "" : "decompress FAILED: "}Block ${blockId} content — ${status}]`;
+    const receipt = complete ? toolOk : toolFail;
+    const toFileOut = toFilePointer(args, ctx, header, body, complete);
+    if (toFileOut !== null) return complete ? toFileOut : toolFail(toFileOut.text);
     const safeBlockId = blockId.replace(/[^a-zA-Z0-9_-]/g, "-");
     const outPath = body.length > 10000 ? join(tmpdir(), `acp-decompress-${safeBlockId}-${randomUUID()}.txt`) : null;
     if (outPath) {
@@ -255,9 +269,9 @@ export function resolveDecompress(
             writeFileSync(outPath, body, { encoding: "utf8", mode: 0o600, flag: "wx" });
             trackedTempFiles.push({ path: outPath, mtimeMs: Date.now() });
             reapTempFiles();
-            return toolOk(`${header}\nContent (${body.length} chars) written to: ${outPath}\nUse the read tool to access it.`);
+            return receipt(`${header}\nContent (${body.length} chars) written to: ${outPath}\nUse the read tool to access it.`);
         } catch (e) {
-            return exportFailureReceipt(outPath, e, body);
+            return exportFailureReceipt(outPath, e, body, complete ? undefined : header);
         }
     }
     // #398/#403 + #1294 P2 wiring (dedup of #1316 × #1298): a successful INLINE
@@ -270,7 +284,7 @@ export function resolveDecompress(
     // lives in a temp file, not the conversation). Range restores
     // (startId/endId) return partial content and never reach here; inactive
     // blocks can never refold.
-    if (!block.active) return toolOk(`${header}\n${body}`);
+    if (!complete || !block.active) return receipt(`${header}\n${body}`);
     // The kernel result is idempotent — a repeat restore recomputes the same
     // span, so the hint stays byte-identical across repeats (old contract:
     // repeat decompress returns identical content). Only the FIRST restore
@@ -440,10 +454,11 @@ function resolveDecompressRange(args: Record<string, unknown>, ctx: ProxyToolCtx
     if (parts.length === 0) {
         return toolFail(`[decompress FAILED: originals for ${startRaw}–${endRaw} are neither in this request's view nor in the content store (pre-CCR fold) — whole-block decompress may still work from cache]`);
     }
-    const header = `[Block ${block.blockId} content — ${startRaw}–${endRaw} — ${parts.length} item(s)]`;
+    const complete = parts.length === pickedSet.size;
+    const header = `[Block ${block.blockId} content — ${startRaw}–${endRaw} — ${parts.length} item(s)${complete ? "" : ", partial recovery"}]`;
     let injText: string;
     const body = parts.join("\n\n");
-    const toFileOut = toFilePointer(args, ctx, header, body);
+    const toFileOut = toFilePointer(args, ctx, header, body, complete);
     if (toFileOut !== null) {
         // #2204: a refused or unwritable export is a hard failure — return the
         // receipt directly. Nothing reached the channel, so no injection is
@@ -463,7 +478,7 @@ function resolveDecompressRange(args: Record<string, unknown>, ctx: ProxyToolCtx
             reapTempFiles();
             injText = `${header}\nContent (${body.length} chars) written to: ${outPath}\nUse the read tool to access it.`;
         } catch (e) {
-            return exportFailureReceipt(outPath, e, body);
+            return exportFailureReceipt(outPath, e, body, complete ? undefined : header);
         }
     } else {
         injText = `${header}\n${body}`;
@@ -478,7 +493,8 @@ function resolveDecompressRange(args: Record<string, unknown>, ctx: ProxyToolCtx
     }
     markDirty(ctx.session);
     ctx.log(`[acp-decompress-range] ${block.blockId} ${startRaw}–${endRaw}: restored ${parts.length} item(s)${restoredFromStore ? ` (${restoredFromStore} from content store)` : ""} via ephemeral injection`);
-    return toolOk(`[decompress ${block.blockId} ${startRaw}–${endRaw}: restored ${parts.length} item(s) — full content follows]`);
+    const ack = `[decompress${complete ? "" : " FAILED:"} ${block.blockId} ${startRaw}–${endRaw}: restored ${parts.length} item(s) — ${complete ? "full content follows" : "partial recovery, some originals unavailable"}]`;
+    return complete ? toolOk(ack) : toolFail(ack);
 }
 
 
@@ -591,12 +607,9 @@ function resolveDerivedDecompress(
             return toolFail(`[decompress FAILED: range restore (startId/endId) of derived-parent blocks is not supported — decompress "${blockId}" without range args (#1333)]`);
         }
         const full = args.full === true || args.full === "true";
-        const cached = blockContentSnapshot(anc.blockContents, block);
-        const view = cached ? (full ? cached.full : (cached.one ?? cached.full)) : undefined;
-        const body = view?.text || block.summary;
-        const count = view?.count ?? 0;
-        const header = `[Block ${blockId} content — ${count} item(s)${full ? ", full" : ""} · read-only from derived session ${anc.id} (#1333)]`;
-        return toolOk(`${header}\n${body}`);
+        const { body, status, complete } = recoverBlock(anc, block, full);
+        const header = `[${complete ? "" : "decompress FAILED: "}Block ${blockId} content — ${status} · read-only from derived session ${anc.id} (#1333)]`;
+        return (complete ? toolOk : toolFail)(`${header}\n${body}`);
     }
     return toolFail(`[Block ${blockId} not found]`);
 }
@@ -817,7 +830,7 @@ function narrowingHint(terms: string[], returned: CompressionBlock[], ranked: Co
  *  block's content is reachable today only via decompress; search pretended
  *  it did not exist). Providers are an enhancement: failures degrade to
  *  summary-only search, never fail the tool call. */
-type OriginalTextProvider = () => Array<{ blockId: string; text: string }>;
+type OriginalTextProvider = () => Array<{ blockId: string; text: string; count?: number }>;
 
 // Strip rendered acp ref tags from folded originals before indexing: the
 // wrapper (`tokens="506" type="text"`) is protocol chrome, not content —
@@ -831,10 +844,10 @@ function stripAcpTags(text: string): string {
 
 function originalTextsOf(session: Session): OriginalTextProvider {
     return () => {
-        const out: Array<{ blockId: string; text: string }> = [];
+        const out: ReturnType<OriginalTextProvider> = [];
         for (const [blockId, content] of session.blockContents) {
             const text = content?.full?.text;
-            if (typeof text === "string" && text.length > 0) out.push({ blockId, text: stripAcpTags(text) });
+            if (text && content.full.count > 0) out.push({ blockId, text: stripAcpTags(text), count: content.full.count });
         }
         return out;
     };
@@ -847,7 +860,7 @@ export function executeSearchContext(
     foreignSessionId?: string,
     plan?: SearchPlanOpts,
     originals?: OriginalTextProvider,
-): ProxyToolResult {
+): ProxyToolResult & { originalCoverage?: string } {
     const query = typeof args.query === "string" ? args.query : "";
     if (query.length === 0) return toolFail("[search_context FAILED: query is required]");
     const scope = foreignSessionId ? ` in session ${foreignSessionId}` : "";
@@ -888,6 +901,7 @@ export function executeSearchContext(
     // via their summary are not repeated. Exceptions degrade to nothing:
     // original-text hits are strictly additive.
     const origHits: Array<{ r: SearchResult; spanText: string | null; count: number }> = [];
+    let coverage = "unavailable";
     if (originals) {
         try {
             const entries = originals().filter((e) => blockById.has(e.blockId) && e.text.length > 0);
@@ -900,10 +914,16 @@ export function executeSearchContext(
                     blockId: e.blockId,
                     tier: blockById.get(e.blockId)?.tier ?? 1,
                 }));
+                const results = searchBlocks(docs, query, { limit: entries.length, algorithm: "substring", minScore: 1e-9 });
+                const covered = new Set<string>();
+                for (const { blockId, count } of entries) {
+                    if (count === undefined || count === blockById.get(blockId)?.effectiveMessageIds.length) covered.add(blockId);
+                }
+                coverage = covered.size === blockById.size ? "complete" : "partial";
                 // #4154: skip blocks whose summary already earned a line above —
                 // the original-text corpus only ADDS hits, never repeats them.
                 const already = new Set(blocks.map((b) => b.blockId));
-                for (const r of searchBlocks(docs, query, { limit: entries.length, algorithm: "substring", minScore: 1e-9 })) {
+                for (const r of results) {
                     if (!r.blockId || already.has(r.blockId)) continue;
                     const block = blockById.get(r.blockId);
                     if (!block) continue;
@@ -913,14 +933,17 @@ export function executeSearchContext(
                 }
             }
         } catch {
-            // originals are best-effort; never fail the search
+            coverage = "failed";
+            origHits.length = 0;
         }
     }
+    const coverageNote = `Original-text search: ${coverage}`;
     if (blocks.length === 0 && origHits.length === 0) {
         // #1875: an empty result is a valid answer to a query, not a failure.
         if (state.blocks.length === 0) return toolOk(`[No compressed blocks exist yet${scope} — nothing to search.]`);
-        const origNote = originals ? " + the folded original text" : "";
-        return toolOk(`[No blocks matched "${query}" among ${state.blocks.length} block(s)${scope}. Scope = compressed topics/summaries (active + folded-away)${origNote} — NOT visible messages or other sessions; absence here ≠ never-discussed.]`);
+        const origNote = coverage === "complete" ? " + the folded original text" : "";
+        const result = toolOk(`[No blocks matched "${query}" among ${state.blocks.length} block(s)${scope}. Scope = compressed topics/summaries (active + folded-away)${origNote} — NOT visible messages or other sessions; absence here ≠ never-discussed. ${coverageNote}.]`);
+        return { ...result, originalCoverage: coverage };
     }
     const lines = blocks.map((b) => {
         const topic = b.topic ?? "(no topic)";
@@ -949,7 +972,7 @@ export function executeSearchContext(
     const tip = narrowingHint(terms, blocks, ranked);
     const tipNote = tip ? `\n\n${tip}` : "";
     const origSection = origLines.length > 0
-        ? `\n\nOriginal-text hit(s) — verbatim folded content that no summary mentions; decompress the block for the full record:\n${origLines.join("\n")}`
+        ? `\n\nOriginal-text hit(s) — verbatim folded content that no summary mentions; decompress the block for available details:\n${origLines.join("\n")}`
         : "";
     const note = foreignSessionId
         ? `\n\n[Read-only search of historical session ${foreignSessionId}. Block ids are per-session namespaces — decompress acts on the current session only. For bulk content use bili export ${foreignSessionId} [--full].]`
@@ -957,7 +980,7 @@ export function executeSearchContext(
     const header = blocks.length === 0
         ? `Found 0 summary block(s) for "${query}"${scope} — but ${origHits.length} folded original(s) match:`
         : `Found ${blocks.length} block(s) for "${query}"${scope}:`;
-    return toolOk(`${header}\n\n${lines.join("\n\n")}${truncNote}${steering}${tipNote}${origSection}${note}`);
+    return toolOk(`${header} [${coverageNote}]\n\n${lines.join("\n\n")}${truncNote}${steering}${tipNote}${origSection}${note}`);
 }
 
 // #841: resolve a requested session id to its compression state without
@@ -996,10 +1019,18 @@ export function executeSearchContextTarget(
         if (local.text.startsWith("[No compressed blocks exist yet") || local.text.startsWith('[No blocks matched "')) {
             const self2 = peekSession(sessionId);
             if (self2) {
+                const warnings: string[] = [];
                 for (const anc of derivedAncestorSessions(self2)) {
                     const inherited = executeSearchContext(args, core, anc.state, anc.id, undefined, originalTextsOf(anc));
-                    if (inherited.text.startsWith("Found ")) return inherited;
+                    if (inherited.text.startsWith("Found ")) {
+                        if (local.originalCoverage && local.originalCoverage !== "complete") warnings.unshift(`[Original-text search: ${local.originalCoverage} in current session]`);
+                        return toolOk([inherited.text, ...warnings].join("\n"));
+                    }
+                    if (inherited.originalCoverage && inherited.originalCoverage !== "complete") {
+                        warnings.push(`[Original-text search: ${inherited.originalCoverage} in session ${anc.id}]`);
+                    }
                 }
+                if (warnings.length) return toolOk([local.text, ...warnings].join("\n"));
             }
         }
         return local;

@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { resolveDecompress } from "../src/decompress-shared.ts";
+import { executeSearchContextTarget, resolveDecompress } from "../src/decompress-shared.ts";
 import { applyRanges } from "../src/stream.ts";
 import { parseCompressInput } from "../src/compress-tool.ts";
 import { createCore, createInitialState, defaultConfig, type Config, type CoreMessage } from "acp-kernel";
@@ -60,7 +60,7 @@ test("resolveDecompress: full:true returns all original messages", () => {
     // WITH nested children, full includes child originals while one has child
     // summaries. Here we assert the full flag propagates to the cached view.
     const fullOut = resolveDecompress({ blockId: blockId2, full: true }, { core: createCore(), config: { modelContextLimit: 200000 } as Config, messages: [], session: s2, log: () => {} }).text;
-    assert.match(fullOut, /full/);
+    assert.match(fullOut, /item\(s\), full, complete\]/);
 });
 
 test("resolveDecompress: cache kept, block stays active, repeat is idempotent (inline restore marks restoredInline)", () => {
@@ -96,9 +96,48 @@ test("resolveDecompress: missing cache + folded messages returns summary, keeps 
     const emptyCtx = { core, config, messages: [] as CoreMessage[], session, log: () => {} };
     const blockBefore = session.state.blocks.find((b) => b.blockId === blockId);
     assert.ok(blockBefore?.active, "block active before decompress");
-    const out = resolveDecompress({ blockId }, emptyCtx).text;
-    // Falls back to summary (count 0 → summary used); block stays active.
-    assert.match(out, /Block b\d+ content/);
+    const out = resolveDecompress({ blockId, full: true }, emptyCtx);
+    assert.equal(out.outcome, "failure");
+    assert.equal(out.text, `[decompress FAILED: Block ${blockId} content — summary only, originals unavailable]\n${blockBefore.summary}`);
     const blockAfter = session.state.blocks.find((b) => b.blockId === blockId);
+    assert.notEqual(blockAfter?.restoredInline, true);
     assert.equal(blockAfter?.active, true, "block NOT deactivated when no content recovered and no cache");
+});
+
+test("partial live and cached restores keep available evidence without enabling refold", () => {
+    const { ctx, session, msgs } = compressARange();
+    const block = session.state.blocks.at(-1)!;
+    const { blockId } = block;
+    assert.ok(block.effectiveMessageIds.length > 1);
+    session.blockContents.clear();
+    for (const full of [true, false]) {
+        const messages = full ? block.effectiveMessageIds.map(() => msgs[0]!) : [];
+        const out = resolveDecompress({ blockId, full }, { ...ctx, messages });
+        assert.equal(out.outcome, "failure");
+        assert.equal(out.text.split("\n")[0], `[decompress FAILED: Block ${blockId} content — 1 item(s), partial recovery]`);
+        assert.match(out.text, /Historical detail 0/);
+        assert.doesNotMatch(out.text, /Re-fold:/);
+        assert.notEqual(session.state.blocks.at(-1)?.restoredInline, true);
+        session.blockContents.set(blockId, { one: null, full: { count: 1, text: "Historical detail 0" } });
+    }
+    const search = () => executeSearchContextTarget({ query: "Historical" }, ctx.core, session.id, session.state, ctx).text;
+    assert.match(search(), /Original-text search: partial/);
+    session.blockContents.set(blockId, { one: null, full: { count: 0, text: block.summary } });
+    assert.match(search(), /Original-text search: unavailable/);
+});
+
+test("one-level restore counts a nested active summary once while full recovery needs its originals", () => {
+    const { ctx, session } = compressARange();
+    const block = session.state.blocks.at(-1)!;
+    session.blockContents.clear();
+    session.state.blocks.push({ ...block, blockId: "b99", summary: "child summary" });
+    block.directBlockIds = ["b99"];
+    const empty = { ...ctx, messages: [] };
+    const full = resolveDecompress({ blockId: block.blockId, full: true }, empty);
+    assert.equal(full.outcome, "failure");
+    assert.match(full.text, /summary only/);
+    const one = resolveDecompress({ blockId: block.blockId }, empty);
+    assert.equal(one.outcome, "success");
+    assert.match(one.text, /1 item\(s\), one level, complete/);
+    assert.match(one.text, /child summary/);
 });
