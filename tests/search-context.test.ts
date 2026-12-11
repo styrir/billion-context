@@ -121,6 +121,7 @@ test("executeSearchContext: original folded text matches when no summary does (#
         undefined,
         () => [{ blockId: state.blocks[0]!.blockId, text: `plain original text containing ${needle} verbatim` }],
     ).text;
+    assert.match(out, /Original-text search: complete/);
     assert.ok(out.includes("Original-text hit(s)"), "original-text section present");
     assert.ok(out.includes("(original text, not in any summary)"), "hit line typed as original text");
     assert.ok(out.includes(needle), "query echoed inside the original preview");
@@ -152,6 +153,7 @@ test("executeSearchContext: throwing originals provider degrades to summary-only
         },
     ).text;
     assert.match(out, /^Found 1 block\(s\) for "auth token":/);
+    assert.match(out, /Original-text search: failed/);
     assert.ok(!out.includes("Original-text hit(s)"), "no original section on provider failure");
 });
 
@@ -197,4 +199,19 @@ test("executeSearchContext: astral char fully inside the prefix is kept (#816 co
     const previewLine = out.split("\n").find((l) => l.startsWith("  ")) ?? "";
     assert.ok(previewLine.includes("\u{1F980}"), "intact pair survives the clamp");
     assert.ok(!hasUnpairedSurrogate(out));
+});
+
+test("no-match reports actual original coverage, independent of result count", () => {
+    const { core, state } = makeSessionWithBlock();
+    const block = state.blocks[0]!;
+    state.blocks.push({ ...block, blockId: "b99" });
+    const first = { blockId: block.blockId, text: "first" };
+    const search = (provider?: () => typeof first[]) =>
+        executeSearchContext({ query: "absent" }, core, state, undefined, undefined, provider).text;
+    for (const out of [search(), search(() => [])]) assert.match(out, /Original-text search: unavailable/);
+    const failed = search(() => { throw new Error("boom"); });
+    assert.match(failed, /Original-text search: failed/);
+    assert.doesNotMatch(failed, /the folded original text|boom/);
+    assert.match(search(() => [first, first]), /Original-text search: partial/);
+    assert.match(search(() => [first, { blockId: "b99", text: "second" }]), /Original-text search: complete/);
 });

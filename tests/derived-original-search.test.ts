@@ -70,3 +70,12 @@ test("an empty ancestor search keeps the child's original empty result", () => {
     child.metadata.derivedFromSessionId = parent.id;
     assert.equal(executeSearchContextTarget({ query: "missingarchivekey" }, core, child.id, child.state).text, "[No compressed blocks exist yet — nothing to search.]");
 });
+
+test("a derived search discloses unavailable parent originals even when the child has no blocks", () => {
+    const parent = folded("missing-parent", "lost");
+    parent.blockContents.clear();
+    const child = session("missing-child");
+    child.metadata.derivedFromSessionId = parent.id;
+    const out = executeSearchContextTarget({ query: "lost" }, core, child.id, child.state);
+    assert.match(out.text, /Original-text search: unavailable in session missing-parent/);
+});

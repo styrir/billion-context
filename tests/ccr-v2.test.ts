@@ -170,6 +170,15 @@ test("CCR v2 range decompress: store-first per-ref beats an arrival placeholder 
     assert.doesNotMatch(injs[0]!.text!, /acp-stored/, "no placeholder leaks into the restored span");
 });
 
+test("CCR v2 range decompress: missing originals are disclosed in both the receipt and the injection", () => {
+    const f = fold({ ccr: false });
+    storeEffectiveCcr(f.session, { enabled: true, minToolTokens: 50 });
+    const out = resolveDecompress({ blockId: f.blockId, startId: "m00002", endId: "m00004" }, { ...ctxOf(f), messages: f.msgs.slice(0, 2) });
+    assert.equal(out.outcome, "failure");
+    assert.match(out.text, /restored 1 item\(s\) — partial recovery/);
+    assert.match(drainPendingRetrievals(f.session)[0]!.text!, /partial recovery/);
+});
+
 test("CCR v2 range decompress: client retry dedupes the injection and the stat (#1207 F5)", () => {
     const f = fold({ ccr: true });
     const ctx = ctxOf(f);
